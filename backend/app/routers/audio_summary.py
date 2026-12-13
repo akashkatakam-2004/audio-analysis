@@ -7,11 +7,14 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, UploadFile
@@ -38,6 +41,8 @@ LOCK = threading.RLock()
 KEYS: dict[str, tuple[str, float]] = {}
 JOBS: set[Path] = set()
 TRANSCRIPTION_LOCK = threading.Lock()
+NVIDIA_LOCKS = WeakValueDictionary()
+NVIDIA_RETRYABLE = {408, 429, 500, 502, 503, 504}
 
 
 def local_browser(request: Request) -> None:
@@ -97,7 +102,51 @@ def require_key(session_id: str | None) -> str:
     return key
 
 
-def poll_nvidia(client: httpx.Client, reply: httpx.Response, headers: dict[str, str]) -> httpx.Response:
+def retry_after_seconds(value: str) -> int:
+    if value.isascii() and value.isdecimal():
+        return int(value) if len(value) <= 10 else 10**10
+    try:
+        date = parsedate_to_datetime(value)
+        return max(0, int(date.timestamp() - time.time()) + 1)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
+
+
+def send_nvidia(
+    request: Callable[[], httpx.Response], *, key_check: bool = False, deadline: float | None = None,
+) -> httpx.Response:
+    wait_budget = 0 if key_check else 150
+    for attempt in range(5):
+        try:
+            reply = request()
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.ProtocolError) as exc:
+            log.warning("NVIDIA connection failed (%s, attempt=%s)", type(exc).__name__, attempt + 1)
+            status = 502
+            delay = 3 * 2**attempt
+            message = "The server could not complete its connection to NVIDIA. Retry to resume your saved progress."
+        else:
+            status = reply.status_code
+            if status not in NVIDIA_RETRYABLE:
+                return reply
+            requested_delay = retry_after_seconds(reply.headers.get("Retry-After", "").strip())
+            delay = max(requested_delay, (8 if status == 429 else 3) * 2**attempt)
+            log.warning("NVIDIA request delayed (HTTP %s, attempt=%s, retry-after=%ss)",
+                        status, attempt + 1, requested_delay)
+            if status == 429:
+                message = "NVIDIA is rate limiting requests. Retry to resume your saved progress."
+                if requested_delay:
+                    message = f"NVIDIA is rate limiting requests. Try again in {requested_delay} seconds to resume."
+            else:
+                message = "NVIDIA is temporarily unavailable. Retry to resume your saved progress."
+        if attempt == 4 or delay > wait_budget or (deadline is not None and time.monotonic() + delay >= deadline):
+            raise HTTPException(status, message)
+        time.sleep(delay)
+        wait_budget -= delay
+
+
+def poll_nvidia(
+    client: httpx.Client, reply: httpx.Response, headers: dict[str, str], *, key_check: bool = False,
+) -> httpx.Response:
     request_id = reply.headers.get("NVCF-REQID") or reply.headers.get("NVCF-REQUEST-ID")
     if not request_id:
         request_id = urlsplit(reply.headers.get("Location", "")).path.rstrip("/").rsplit("/", 1)[-1]
@@ -111,10 +160,14 @@ def poll_nvidia(client: httpx.Client, reply: httpx.Response, headers: dict[str, 
     except ValueError:
         raise HTTPException(502, "NVIDIA queued the response without a tracking ID. Try again.") from None
 
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + (8 if key_check else 180)
     while time.monotonic() < deadline:
         time.sleep(2)
-        reply = client.get(f"{STATUS_ENDPOINT}/{request_id}", headers=headers, timeout=20)
+        reply = send_nvidia(
+            lambda: client.get(f"{STATUS_ENDPOINT}/{request_id}", headers=headers, timeout=8 if key_check else 20),
+            key_check=key_check,
+            deadline=deadline,
+        )
         if reply.status_code != 202:
             return reply
     raise HTTPException(504, "NVIDIA is still processing a section. Retry to resume the report.")
@@ -136,40 +189,42 @@ def complete(client: httpx.Client, key: str, system: str, text: str, max_tokens:
         "chat_template_kwargs": {"enable_thinking": False},
     }
     headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    key_check = max_tokens == 16
+    fingerprint = sha256(key.encode("utf-8")).digest()
     for attempt in range(3):
+        with LOCK:
+            gate = NVIDIA_LOCKS.get(fingerprint)
+            if gate is None:
+                gate = threading.Lock()
+                NVIDIA_LOCKS[fingerprint] = gate
+        if not gate.acquire(timeout=2 if key_check else 300):
+            raise HTTPException(503, "This NVIDIA key is busy. Retry to resume your saved progress.")
         try:
             payload["seed"] = 42 + attempt
-            reply = client.post(ENDPOINT, headers=headers, json=payload)
+            reply = send_nvidia(lambda: client.post(ENDPOINT, headers=headers, json=payload), key_check=key_check)
             if reply.status_code == 202:
-                reply = poll_nvidia(client, reply, headers)
-        except httpx.RequestError:
-            if attempt == 2:
-                raise HTTPException(502, "Could not reach NVIDIA. Check your connection and retry.") from None
-        else:
-            if reply.status_code in (401, 403):
-                raise HTTPException(reply.status_code, "NVIDIA rejected this key or denied access to Lightning.")
-            if reply.status_code == 429 and (attempt == 2 or max_tokens == 16):
-                raise HTTPException(429, "NVIDIA is rate limiting requests. Try again later.")
-            if reply.is_success:
-                finish = None
-                try:
-                    choice = reply.json()["choices"][0]
-                    finish = choice.get("finish_reason")
-                    content = (choice["message"]["content"] or "").strip()
-                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-                    content = ""
-                if content and (finish != "length" or max_tokens == 16):
-                    return content
-                log.warning("NVIDIA returned no complete answer (reason=%s, budget=%s, attempt=%s)",
-                            finish, payload["max_tokens"], attempt + 1)
-                if attempt == 2:
-                    raise IncompleteResponse()
-                payload["max_tokens"] = min(16384, payload["max_tokens"] * 2)
-            elif reply.status_code < 500 and reply.status_code != 429:
-                raise HTTPException(502, f"NVIDIA rejected the model request (HTTP {reply.status_code}).")
+                reply = poll_nvidia(client, reply, headers, key_check=key_check)
+        finally:
+            gate.release()
+        if reply.status_code in (401, 403):
+            raise HTTPException(reply.status_code, "NVIDIA rejected this key or denied access to Lightning.")
+        if not reply.is_success:
+            raise HTTPException(502, f"NVIDIA rejected the model request (HTTP {reply.status_code}).")
+        finish = None
+        try:
+            choice = reply.json()["choices"][0]
+            finish = choice.get("finish_reason")
+            content = (choice["message"]["content"] or "").strip()
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            content = ""
+        if content and (finish != "length" or key_check):
+            return content
+        log.warning("NVIDIA returned no complete answer (reason=%s, budget=%s, attempt=%s)",
+                    finish, payload["max_tokens"], attempt + 1)
+        payload["max_tokens"] = min(16384, payload["max_tokens"] * 2)
         if attempt < 2:
             time.sleep(2 ** attempt)
-    raise HTTPException(502, "NVIDIA is temporarily unavailable. Try again.")
+    raise IncompleteResponse()
 
 
 @router.put("/key")
