@@ -222,7 +222,7 @@ def complete(client: httpx.Client, key: str, system: str, text: str, max_tokens:
             return content
         log.warning("NVIDIA returned no complete answer (reason=%s, budget=%s, attempt=%s)",
                     finish, payload["max_tokens"], attempt + 1)
-        if finish == "length" and not content and not key_check:
+        if finish == "length" and not key_check:
             raise IncompleteResponse()
         payload["max_tokens"] = min(16384, payload["max_tokens"] * 2)
         if attempt < 2:
