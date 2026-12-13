@@ -119,6 +119,11 @@ def poll_nvidia(client: httpx.Client, reply: httpx.Response, headers: dict[str, 
     raise HTTPException(504, "NVIDIA is still processing a section. Retry to resume the report.")
 
 
+class IncompleteResponse(HTTPException):
+    def __init__(self):
+        super().__init__(502, "NVIDIA could not finish a section. Retry to resume from the last saved section.")
+
+
 def complete(client: httpx.Client, key: str, system: str, text: str, max_tokens: int) -> str:
     payload = {
         "model": MODEL,
@@ -126,11 +131,13 @@ def complete(client: httpx.Client, key: str, system: str, text: str, max_tokens:
         "temperature": 0.2,
         "max_tokens": max_tokens,
         "stream": False,
+        "reasoning_budget": 0,
         "chat_template_kwargs": {"enable_thinking": False},
     }
     headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
     for attempt in range(3):
         try:
+            payload["seed"] = 42 + attempt
             reply = client.post(ENDPOINT, headers=headers, json=payload)
             if reply.status_code == 202:
                 reply = poll_nvidia(client, reply, headers)
@@ -155,7 +162,7 @@ def complete(client: httpx.Client, key: str, system: str, text: str, max_tokens:
                 log.warning("NVIDIA returned no complete answer (reason=%s, budget=%s, attempt=%s)",
                             finish, payload["max_tokens"], attempt + 1)
                 if attempt == 2:
-                    raise HTTPException(502, "NVIDIA could not finish a section. Retry to resume from the last saved section.")
+                    raise IncompleteResponse()
                 payload["max_tokens"] = min(16384, payload["max_tokens"] * 2)
             elif reply.status_code < 500 and reply.status_code != 429:
                 raise HTTPException(502, f"NVIDIA rejected the model request (HTTP {reply.status_code}).")
@@ -394,6 +401,21 @@ def detailed_notes_prompt(guidance: str, transcript: str, duration: float) -> st
     )
 
 
+def split_report_source(source: str) -> tuple[str, str] | None:
+    lines = source.splitlines()
+    if len(lines) > 1:
+        middle = len(lines) // 2
+        return "\n".join(lines[:middle]), "\n".join(lines[middle:])
+    words = source.split()
+    if len(words) < 2:
+        return None
+    middle = len(words) // 2
+    start = [words[0]] if re.fullmatch(r"\[\d+:\d{2}:\d{2}\]", words[0]) else []
+    if start and middle == 1:
+        return None
+    return " ".join(words[:middle]), " ".join(start + words[middle:])
+
+
 def summarize(key: str, parts: list[dict], checkpoint: Path) -> dict:
     notes, facts = [], []
     try:
@@ -406,15 +428,37 @@ def summarize(key: str, parts: list[dict], checkpoint: Path) -> dict:
         "Use the transcript's language and copy its timestamps exactly. Return plain text. "
     )
     with httpx.Client(timeout=120) as client:
-        def section(label: str, prompt: str, source: str, budget: int) -> str:
-            if label not in saved:
+        def section(label: str, prompt: str, source: str, budget: int, depth: int = 0) -> str:
+            if label in saved:
+                return saved[label]
+            if depth:
+                prompt_for_excerpt = (
+                    prompt + " The source is an excerpt. Cover its substantive details and finish within 250 words. "
+                    "Stop when you have covered the excerpt."
+                )
+            else:
+                prompt_for_excerpt = prompt
+            excerpt_prefix = f"{label} / "
+            if not any(name.startswith(excerpt_prefix) for name in saved):
                 try:
-                    saved[label] = complete(client, key, prompt, source, budget)
+                    saved[label] = complete(client, key, prompt_for_excerpt, source, budget)
+                except IncompleteResponse:
+                    pass
                 except HTTPException as exc:
                     raise HTTPException(exc.status_code, f"{label}: {exc.detail}") from None
-                temporary = checkpoint.with_suffix(".tmp")
-                temporary.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
-                temporary.replace(checkpoint)
+            if label not in saved:
+                excerpts = split_report_source(source) if depth < 3 else None
+                if excerpts is None:
+                    raise HTTPException(502, f"{label}: {IncompleteResponse().detail}")
+                responses = [
+                    section(f"{excerpt_prefix}{index}", prompt, excerpt, budget, depth + 1)
+                    for index, excerpt in enumerate(excerpts, start=1)
+                ]
+                substantive = [answer for answer in responses if answer.strip(" .*!\n\t").casefold() != "none"]
+                saved[label] = "\n".join(substantive) or "NONE"
+            temporary = checkpoint.with_suffix(".tmp")
+            temporary.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(checkpoint)
             return saved[label]
 
         for start, end, transcript in note_sections(parts):
