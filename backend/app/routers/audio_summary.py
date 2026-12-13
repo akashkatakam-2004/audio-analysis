@@ -590,6 +590,23 @@ TIME_PLACEHOLDERS = re.compile(r"⟦T(\d+)⟧")
 TELUGU_LETTERS = re.compile(r"[\u0c05-\u0c39]")
 
 
+def split_translation_source(source: str) -> tuple[str, str, str] | None:
+    middle = len(source) // 2
+    boundaries = [
+        match for match in re.finditer(r"\s+", source)
+        if len(source) // 4 <= match.start() and match.end() <= len(source) * 3 // 4
+    ]
+    if not boundaries:
+        return None
+    # A paragraph or sentence boundary avoids breaking the surrounding thought.
+    natural = [
+        match for match in boundaries
+        if "\n" in match[0] or (match.start() and source[match.start() - 1] in ".!?")
+    ]
+    boundary = min(natural or boundaries, key=lambda match: abs(match.start() - middle))
+    return source[:boundary.start()], boundary[0], source[boundary.end():]
+
+
 def translate_section(client: httpx.Client, key: str, instruction: str, source: str) -> str:
     timestamps = REPORT_TIMES.findall(source)
     if not timestamps:
@@ -601,10 +618,7 @@ def translate_section(client: httpx.Client, key: str, instruction: str, source: 
     placeholders = iter(f"⟦T{index}⟧" for index in range(len(timestamps)))
     protected = REPORT_TIMES.sub(lambda _: next(placeholders), source)
     prompt = instruction + " Copy every ⟦T0⟧-style marker exactly, in the original order."
-    try:
-        translated = complete(client, key, prompt, protected, 3072)
-    except IncompleteResponse:
-        translated = ""
+    translated = complete(client, key, prompt, protected, 3072)
     if TIME_PLACEHOLDERS.findall(translated) == [str(index) for index in range(len(timestamps))]:
         result = TIME_PLACEHOLDERS.sub(lambda match: timestamps[int(match[1])], translated)
         if REPORT_TIMES.findall(result) == timestamps:
@@ -636,22 +650,43 @@ def translate_report(key: str, summary: dict, checkpoint: Path) -> dict:
         saved = {}
     translated = {}
     with httpx.Client(timeout=120) as client:
+        def translate_piece(source: str, depth: int = 0) -> str:
+            digest = sha256(source.encode("utf-8")).hexdigest()
+            if digest in saved:
+                return saved[digest]
+            split_key = f"split:{digest}"
+            result = None
+            if split_key not in saved:
+                try:
+                    result = translate_section(client, key, instruction, source)
+                except IncompleteResponse:
+                    pass
+            if result is None:
+                parts = split_translation_source(source) if depth < 4 else None
+                if parts is None:
+                    raise IncompleteResponse()
+                saved[split_key] = True
+                left, separator, right = parts
+                result = translate_piece(left, depth + 1) + separator + translate_piece(right, depth + 1)
+            if len(re.findall(r"[A-Za-z]{2,}", source)) >= 4 and not TELUGU_LETTERS.search(result):
+                raise HTTPException(502, "NVIDIA did not return Telugu for a report section. Try Telugu again.")
+            saved[digest] = result
+            temporary = checkpoint.with_suffix(".tmp")
+            temporary.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(checkpoint)
+            return result
+
         for field in ("overview", "notes", "facts"):
             if field == "facts" and summary[field] == "No facts extracted.":
                 translated[field] = "వాస్తవాలు గుర్తించబడలేదు."
                 continue
             sections = []
-            for part in report_chunks(summary[field]):
-                digest = sha256(part.encode("utf-8")).hexdigest()
-                if digest not in saved:
-                    result = translate_section(client, key, instruction, part)
-                    if len(re.findall(r"[A-Za-z]{2,}", part)) >= 4 and not TELUGU_LETTERS.search(result):
-                        raise HTTPException(502, "NVIDIA did not return Telugu for a report section. Try Telugu again.")
-                    saved[digest] = result
-                    temporary = checkpoint.with_suffix(".tmp")
-                    temporary.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
-                    temporary.replace(checkpoint)
-                sections.append(saved[digest])
+            for index, part in enumerate(report_chunks(summary[field]), start=1):
+                try:
+                    sections.append(translate_piece(part))
+                except HTTPException as exc:
+                    section_name = {"overview": "Overview", "notes": "Detailed notes", "facts": "All facts"}[field]
+                    raise HTTPException(exc.status_code, f"{section_name}, part {index}: {exc.detail}") from None
             translated[field] = "\n\n".join(sections)
     if not TELUGU_LETTERS.search(" ".join(translated[field] for field in ("overview", "notes"))):
         checkpoint.unlink(missing_ok=True)
