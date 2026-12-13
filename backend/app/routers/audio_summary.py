@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import threading
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, UploadFile
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 from ..config import get_settings
 
@@ -22,6 +23,9 @@ log = logging.getLogger(__name__)
 MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 COOKIE = "audio_summary_session"
+HOSTED_WEB_ORIGIN = os.getenv("AUDIO_SUMMARY_WEB_ORIGIN", "").rstrip("/")
+SESSION_HEADER = "X-Audio-Session"
+MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024
 KEY_IDLE_SECONDS = 3600
 MAX_UPLOAD = 1024 ** 3
 PART_SECONDS = 15 * 60
@@ -35,9 +39,12 @@ TRANSCRIPTION_LOCK = threading.Lock()
 
 
 def local_browser(request: Request) -> None:
-    # Only the local app can manage the key or start work. Old API routes have separate auth.
-    host = request.url.hostname
     origin = request.headers.get("origin")
+    if HOSTED_WEB_ORIGIN:
+        if origin != HOSTED_WEB_ORIGIN or not session(request):
+            raise HTTPException(403, "Open Audio Summary from its configured website.")
+        return
+    host = request.url.hostname
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise HTTPException(403, "Open Audio Summary on localhost.")
     if origin and urlsplit(origin).netloc != request.headers.get("host"):
@@ -53,8 +60,20 @@ class KeyInput(BaseModel):
     key: SecretStr
 
 
+class BrowserSegment(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class BrowserTranscript(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    size: int = Field(gt=0, le=MAX_UPLOAD)
+    duration: float = Field(gt=0, allow_inf_nan=False)
+    segments: list[BrowserSegment] = Field(min_length=1, max_length=20000)
+
+
 def session(request: Request) -> str | None:
-    value = request.cookies.get(COOKIE, "")
+    value = request.headers.get(SESSION_HEADER, "") if HOSTED_WEB_ORIGIN else request.cookies.get(COOKIE, "")
     return value if ID.fullmatch(value) else None
 
 
@@ -121,7 +140,8 @@ def save_key(body: KeyInput, request: Request, response: Response):
     session_id = session(request) or uuid4().hex
     with LOCK:
         KEYS[session_id] = (key, time.monotonic() + KEY_IDLE_SECONDS)
-    response.set_cookie(COOKIE, session_id, httponly=True, samesite="strict", path="/api/audio-summary")
+    if not HOSTED_WEB_ORIGIN:
+        response.set_cookie(COOKIE, session_id, httponly=True, samesite="strict", path="/api/audio-summary")
     return {"active": True, "masked": f"••••{key[-4:]}"}
 
 
@@ -196,6 +216,53 @@ async def upload(request: Request, file: UploadFile):
 @router.get("/recordings/{recording_id}")
 def recording(request: Request, recording_id: str):
     return get_recording(request, recording_id)[1]
+
+
+@router.post("/transcripts", status_code=201)
+async def upload_transcript(request: Request):
+    if not HOSTED_WEB_ORIGIN:
+        raise HTTPException(404, "Browser transcription is configured for the hosted app.")
+    session_id = session(request)
+    require_key(session_id)
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > MAX_TRANSCRIPT_BYTES:
+            raise HTTPException(413, "The transcript is too large to save.")
+        payload.extend(chunk)
+    try:
+        transcript = BrowserTranscript.model_validate_json(payload)
+    except ValidationError:
+        raise HTTPException(422, "The browser returned an invalid transcript.") from None
+
+    parts: dict[int, list[str]] = {}
+    previous_time = 0.0
+    for segment in transcript.segments:
+        if segment.start < previous_time or segment.start >= transcript.duration:
+            raise HTTPException(422, "The browser returned invalid transcript timestamps.")
+        previous_time = segment.start
+        text = " ".join(segment.text.split())
+        if text:
+            parts.setdefault(int(segment.start) // PART_SECONDS, []).append(f"[{timestamp(segment.start)}] {text}")
+    if not parts:
+        raise HTTPException(422, "No speech was found in this recording.")
+
+    recording_id = uuid4().hex
+    data = {
+        "id": recording_id, "name": transcript.name, "size": transcript.size, "status": "uploaded", "error": None,
+        "parts": [
+            {"start": index * PART_SECONDS, "end": min((index + 1) * PART_SECONDS, transcript.duration), "text": "\n".join(lines)}
+            for index, lines in parts.items()
+        ],
+    }
+    data["transcript"] = "\n".join(part["text"] for part in data["parts"])
+    folder = ROOT / session_id / recording_id
+    folder.mkdir(parents=True)
+    try:
+        write_recording(folder, data)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return data
 
 
 @lru_cache(maxsize=1)

@@ -1,13 +1,24 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
-const BASE = "/api/audio-summary";
+const hostedApi = import.meta.env.VITE_HOSTED_API_URL?.replace(/\/$/, "");
+const BASE = `${hostedApi || ""}/api/audio-summary`;
 const activeJob = (status) => ["transcribing", "summarizing", "translating"].includes(status);
 const results = [["Overview", "overview"], ["Detailed notes", "notes"], ["All facts", "facts"]];
 const teluguResults = [["సారాంశం", "overview"], ["వివరణాత్మక గమనికలు", "notes"], ["అన్ని వాస్తవాలు", "facts"]];
 
 async function request(path, options) {
-  const response = await fetch(`${BASE}${path}`, options);
+  const headers = new Headers(options?.headers);
+  if (hostedApi) {
+    const storageKey = "audio-summary-browser-session";
+    let session = localStorage.getItem(storageKey);
+    if (!session) {
+      session = crypto.randomUUID().replaceAll("-", "");
+      localStorage.setItem(storageKey, session);
+    }
+    headers.set("X-Audio-Session", session);
+  }
+  const response = await fetch(`${BASE}${path}`, { ...options, headers });
   if (response.status === 204) return;
   const body = await response.json().catch(() => null);
   if (!response.ok) {
@@ -30,10 +41,12 @@ export default function AudioSummary() {
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyError, setKeyError] = useState("");
   const [file, setFile] = useState(null);
+  const [preparedTranscript, setPreparedTranscript] = useState(null);
   const [record, setRecord] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [browserProgress, setBrowserProgress] = useState("");
   const [teluguFor, setTeluguFor] = useState(null);
   const current = record?.id === recordingId ? record : null;
   const processing = activeJob(current?.status);
@@ -139,15 +152,38 @@ export default function AudioSummary() {
       setError("Choose a file up to 1 GB.");
       return;
     }
-    const data = new FormData();
-    data.append("file", file);
     try {
-      const uploaded = await changeRecording("/recordings", { method: "POST", body: data });
+      let uploaded;
+      if (hostedApi) {
+        setBusy(true);
+        setError("");
+        let transcript = preparedTranscript;
+        if (!transcript) {
+          setBrowserProgress("Preparing audio and the browser speech model…");
+          const { transcribeInBrowser } = await import("../browserTranscription");
+          transcript = await transcribeInBrowser(file, setBrowserProgress);
+          setPreparedTranscript(transcript);
+        }
+        setBrowserProgress("Saving the transcript…");
+        uploaded = await changeRecording("/transcripts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(transcript),
+        });
+      } else {
+        const data = new FormData();
+        data.append("file", file);
+        uploaded = await changeRecording("/recordings", { method: "POST", body: data });
+      }
       setRecord(uploaded);
       setFile(null);
+      setPreparedTranscript(null);
       navigate(`/recordings/${uploaded.id}`);
-    } catch {
-      // The request handler displays the error.
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+      setBrowserProgress("");
     }
   }
 
@@ -242,14 +278,18 @@ export default function AudioSummary() {
         </section>
 
         <section aria-labelledby="recording" className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
-          <h2 id="recording" className="text-lg font-semibold">{current ? "Recording" : "Upload a recording"}</h2>
+          <h2 id="recording" className="text-lg font-semibold">{current ? "Recording" : hostedApi ? "Choose a recording" : "Upload a recording"}</h2>
           {!recordingId ? (
             <form onSubmit={upload} className="mt-4 space-y-4">
               <input aria-label="Audio file" type="file" accept=".mp3,.wav,.m4a,.ogg,.webm" disabled={busy}
-                onChange={(event) => { setFile(event.target.files[0] || null); setError(""); }}
+                onChange={(event) => { setFile(event.target.files[0] || null); setPreparedTranscript(null); setError(""); }}
                 className="block w-full text-sm text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:font-semibold file:text-slate-800" />
               <p className="text-xs text-slate-600">MP3, WAV, M4A, OGG, or WEBM · Up to 1 GB</p>
-              <button className={primary} disabled={!file || !keyStatus.active || busy}>{busy ? "Uploading…" : "Upload"}</button>
+              {hostedApi && <p className="text-sm text-slate-600">Audio stays on your device. Keep this tab open while the browser transcribes it.</p>}
+              <button className={primary} disabled={!file || !keyStatus.active || busy}>
+                {busy ? "Working…" : hostedApi ? (preparedTranscript ? "Save transcript" : "Transcribe recording") : "Upload"}
+              </button>
+              {browserProgress && <p role="status" className="text-sm text-emerald-800">{browserProgress}</p>}
             </form>
           ) : current ? (
             <>
@@ -266,7 +306,7 @@ export default function AudioSummary() {
               <div className="mt-4 flex flex-wrap gap-2">
                 {(!current.summary || current.status === "failed") && !processing && (
                   <button type="button" className={primary} onClick={process} disabled={!keyStatus.active || busy}>
-                    {current.status === "failed" ? "Retry processing" : "Process recording"}
+                    {current.status === "failed" ? "Retry processing" : hostedApi ? "Generate report" : "Process recording"}
                   </button>
                 )}
                 {!processing && <Link to="/" className={secondary} onClick={() => setFile(null)}>New recording</Link>}

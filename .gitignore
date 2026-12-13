@@ -9,6 +9,8 @@ __pycache__/
 data/
 node_modules/
 dist/
+.vercel/
+.railway/
 *.log
 *.db
 *.sqlite*
