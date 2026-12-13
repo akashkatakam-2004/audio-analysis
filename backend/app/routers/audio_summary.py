@@ -37,6 +37,7 @@ PART_SECONDS = 15 * 60
 ROOT = Path(get_settings().storage_dir).resolve() / "audio-summary"
 FORMATS = {".mp3", ".wav", ".m4a", ".ogg", ".webm"}
 ID = re.compile(r"[0-9a-f]{32}\Z")
+TELUGU_LETTERS = re.compile(r"[\u0c05-\u0c39]")
 LOCK = threading.RLock()
 KEYS: dict[str, tuple[str, float]] = {}
 JOBS: set[Path] = set()
@@ -221,6 +222,8 @@ def complete(client: httpx.Client, key: str, system: str, text: str, max_tokens:
             return content
         log.warning("NVIDIA returned no complete answer (reason=%s, budget=%s, attempt=%s)",
                     finish, payload["max_tokens"], attempt + 1)
+        if finish == "length" and not content and not key_check:
+            raise IncompleteResponse()
         payload["max_tokens"] = min(16384, payload["max_tokens"] * 2)
         if attempt < 2:
             time.sleep(2 ** attempt)
@@ -488,6 +491,29 @@ def clean_report_transcript(source: str) -> str:
     return "\n".join(lines).strip()
 
 
+def report_fallback(label: str, source: str) -> str:
+    """Preserve the source of a section whose generated answer was repeatedly cut off."""
+    telugu = bool(TELUGU_LETTERS.search(source))
+    if label.startswith("Detailed notes at "):
+        heading = (
+            "ఈ భాగానికి రూపొందించిన గమనికలు పూర్తికాలేదు. ట్రాన్స్‌క్రిప్ట్ భాగం:"
+            if telugu else "Transcript excerpt (generated notes were cut off):"
+        )
+        return f"{heading}\n{source}"
+    if label.startswith("Facts at "):
+        return (
+            "ఈ భాగానికి వాస్తవాల జాబితా పూర్తికాలేదు. సమయ ముద్రలతో ఉన్న గమనికలను చూడండి."
+            if telugu else "Fact extraction for this excerpt was cut off. See the timestamped notes."
+        )
+    if label.startswith("Overview group "):
+        # The final overview can still use the group's completed notes.
+        return source
+    return (
+        "అవలోకనం పూర్తికాలేదు. సమయ ముద్రలతో ఉన్న వివరణాత్మక గమనికలు క్రింద ఉన్నాయి."
+        if telugu else "Overview generation was cut off. The timestamped detailed notes are below."
+    )
+
+
 def summarize(key: str, parts: list[dict], checkpoint: Path) -> dict:
     notes, facts = [], []
     try:
@@ -508,13 +534,15 @@ def summarize(key: str, parts: list[dict], checkpoint: Path) -> dict:
                 model_source = clean_report_transcript(source)
             if not model_source:
                 return "NONE"
-            if depth:
+            prompt_for_excerpt = prompt
+            if depth and label.startswith("Detailed notes at "):
                 prompt_for_excerpt = (
-                    prompt + " The source is an excerpt. Cover its substantive details and finish within 250 words. "
-                    "Stop when you have covered the excerpt."
+                    guidance + "Write one to four timestamped bullets about this excerpt. "
+                    "Include concrete details from the excerpt. Skip repeated words and filler. "
+                    "Write at most 120 words and then stop."
                 )
-            else:
-                prompt_for_excerpt = prompt
+            elif depth:
+                prompt_for_excerpt += " Cover only this excerpt. Stop when you have covered the substantive details."
             excerpt_prefix = f"{label} / "
             if not any(name.startswith(excerpt_prefix) for name in saved):
                 try:
@@ -526,13 +554,15 @@ def summarize(key: str, parts: list[dict], checkpoint: Path) -> dict:
             if label not in saved:
                 excerpts = split_report_source(source) if depth < 3 else None
                 if excerpts is None:
-                    raise HTTPException(502, f"{label}: {IncompleteResponse().detail}")
-                responses = [
-                    section(f"{excerpt_prefix}{index}", prompt, excerpt, budget, depth + 1)
-                    for index, excerpt in enumerate(excerpts, start=1)
-                ]
-                substantive = [answer for answer in responses if answer.strip(" .*!\n\t").casefold() != "none"]
-                saved[label] = "\n".join(substantive) or "NONE"
+                    log.warning("NVIDIA repeatedly cut off a report excerpt; keeping the source for that section")
+                    saved[label] = report_fallback(label, model_source)
+                else:
+                    responses = [
+                        section(f"{excerpt_prefix}{index}", prompt, excerpt, budget, depth + 1)
+                        for index, excerpt in enumerate(excerpts, start=1)
+                    ]
+                    substantive = [answer for answer in responses if answer.strip(" .*!\n\t").casefold() != "none"]
+                    saved[label] = "\n".join(substantive) or "NONE"
             temporary = checkpoint.with_suffix(".tmp")
             temporary.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
             temporary.replace(checkpoint)
@@ -642,7 +672,6 @@ def report_chunks(text: str):
 
 REPORT_TIMES = re.compile(r"(?<!\d)\d{1,3}:\d{2}(?::\d{2})?(?!\d)")
 TIME_PLACEHOLDERS = re.compile(r"⟦T(\d+)⟧")
-TELUGU_LETTERS = re.compile(r"[\u0c05-\u0c39]")
 
 
 def split_translation_source(source: str) -> tuple[str, str, str] | None:
